@@ -14,6 +14,10 @@ import {
   normalizeScriptSearchResults,
   normalizeScriptSources,
 } from '@/lib/source-script';
+import {
+  resolveTVBoxBridgeSites,
+  runTVBoxBridgeSearch,
+} from '@/lib/tvbox-bridge.server';
 
 export const runtime = 'nodejs';
 
@@ -27,6 +31,7 @@ export async function GET(request: NextRequest) {
   const query = searchParams.get('q');
   const specialOnly = searchParams.get('special') === '1';
   const privateOnly = searchParams.get('privateOnly') === '1';
+  const tvboxOnly = searchParams.get('tvboxOnly') === '1';
 
   if (!query) {
     return new Response(
@@ -41,7 +46,7 @@ export async function GET(request: NextRequest) {
   }
 
   const config = await getConfig();
-  const apiSites = privateOnly
+  const apiSites = privateOnly || tvboxOnly
     ? []
     : await getAvailableApiSites(authInfo.username, specialOnly);
   const [hasOpenListPermission, hasEmbyPermission] = await Promise.all([
@@ -50,8 +55,8 @@ export async function GET(request: NextRequest) {
   ]);
   // 特殊源入口（/under）只搜影视源：私人影库（OpenList/Emby）不参与搜索。
   // 否则 0 个特殊源时也会去搜私人影库，既串味又要白等 20s 超时。
-  const canAccessOpenList = hasOpenListPermission && !specialOnly;
-  const canAccessEmby = hasEmbyPermission && !specialOnly;
+  const canAccessOpenList = hasOpenListPermission && !specialOnly && !tvboxOnly;
+  const canAccessEmby = hasEmbyPermission && !specialOnly && !tvboxOnly;
 
   // 创建权重映射表
   const weightMap = new Map<string, number>();
@@ -82,7 +87,7 @@ export async function GET(request: NextRequest) {
     config.EmbyConfig.Sources.length > 0 &&
     config.EmbyConfig.Sources.some(s => s.enabled && s.ServerURL)
   );
-  const enabledScripts = privateOnly ? [] : await listEnabledSourceScripts();
+  const enabledScripts = privateOnly || tvboxOnly ? [] : await listEnabledSourceScripts();
 
   // 共享状态
   let streamClosed = false;
@@ -121,7 +126,23 @@ export async function GET(request: NextRequest) {
         }
       }
 
-      const totalSourceCount = sortedApiSites.length + (hasOpenList ? 1 : 0) + embySourcesCount + enabledScripts.length;
+      // TVBox 桥接源：一个桥接 site 展开成一个本地源条目（tvbox:<siteKey>）。
+      // 桥接不可达时返回空数组，静默降级，不影响其它源。
+      const bridgeSites = privateOnly
+        ? []
+        : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+            (error) => {
+              console.warn('[Search WS] 获取 TVBox 桥接站点失败:', error);
+              return [];
+            }
+          );
+
+      const totalSourceCount =
+        sortedApiSites.length +
+        (hasOpenList ? 1 : 0) +
+        embySourcesCount +
+        enabledScripts.length +
+        bridgeSites.length;
 
       // 发送开始事件
       const startEvent = `data: ${JSON.stringify({
@@ -574,8 +595,86 @@ export async function GET(request: NextRequest) {
         }
       });
 
+      const bridgePromises =
+        bridgeSites.length > 0
+          ? [
+              runTVBoxBridgeSearch({
+                sites: bridgeSites,
+                keyword: query,
+                onSource: ({ site, results, error }) => {
+                  let filteredResults = results;
+                  if (!config.SiteConfig.DisableYellowFilter) {
+                    filteredResults = filteredResults.filter((result) => {
+                      const typeName = result.type_name || '';
+                      return !yellowWords.some((word: string) =>
+                        typeName.includes(word)
+                      );
+                    });
+                  }
+                  filteredResults = filteredResults.map((result) => ({
+                    ...result,
+                    weight: result.weight ?? weightMap.get(result.source) ?? 0,
+                  }));
+
+                  completedSources++;
+
+                  if (!streamClosed) {
+                    const payload = error
+                      ? {
+                          type: 'source_error' as const,
+                          source: site.key,
+                          sourceName: site.name,
+                          error,
+                          timestamp: Date.now(),
+                        }
+                      : {
+                          type: 'source_result' as const,
+                          source: site.key,
+                          sourceName: site.name,
+                          results: filteredResults,
+                          timestamp: Date.now(),
+                        };
+                    if (
+                      !safeEnqueue(
+                        encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)
+                      )
+                    ) {
+                      streamClosed = true;
+                      return;
+                    }
+                  }
+
+                  if (filteredResults.length > 0) {
+                    allResults.push(...filteredResults);
+                  }
+
+                  if (completedSources === totalSourceCount && !streamClosed) {
+                    const completeEvent = `data: ${JSON.stringify({
+                      type: 'complete',
+                      totalResults: allResults.length,
+                      completedSources,
+                      timestamp: Date.now(),
+                    })}\n\n`;
+                    if (safeEnqueue(encoder.encode(completeEvent))) {
+                      streamClosed = true;
+                      try {
+                        controller.close();
+                      } catch (error) {
+                        console.warn('Failed to close controller:', error);
+                      }
+                    }
+                  }
+                },
+              }),
+            ]
+          : [];
+
       // 等待所有搜索完成
-      await Promise.allSettled([...searchPromises, ...scriptPromises]);
+      await Promise.allSettled([
+        ...searchPromises,
+        ...scriptPromises,
+        ...bridgePromises,
+      ]);
     },
 
     cancel() {

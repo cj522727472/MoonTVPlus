@@ -11,6 +11,65 @@ export interface ChangelogEntry {
 
 export const changelog: ChangelogEntry[] = [
   {
+    version: "228.0.0",
+    date: "2026-12-28",
+    added: [
+    "新增画面比例设置",
+    "新增智能切源功能",
+    "新增弹幕偏移设置",
+    "新增自动连播开关",
+    "音乐新增播放失败时自动跨平台换源",
+    "动漫数据源镜像站新增自动寻址",
+    "动漫数据源新增服务器代理连接方式",
+    "新增只搜tvbox",
+    "生态应用增加安卓本地版"
+    ],
+    changed: [
+    "优化tvbox桥接源优选",
+    "移除音乐v1接口",
+    "时刻表匹配资源时自动日文转中文",
+    "调整登录注册页面元素间距",
+    "edgeone部署时自动执行数据库迁移"
+    ],
+    fixed: [
+    "修复搜索tvbox桥接源导致的接口整体失败",
+    "修复搜索结果传递问题"
+    ]
+  },
+  {
+    version: "227.2.0",
+    date: "2026-12-02",
+    added: [
+    "新增两个时刻表数据源"
+    ],
+    changed: [
+      // 无变更内容
+    ],
+    fixed: [
+    "tvbox桥接源关闭时移除视频源和直播源",
+    "动漫数据默认数据源为自定义时可配置baseurl",
+    "修复bangumi-proxy.worker.js过早加载"
+    ]
+  },
+  {
+    version: "227.1.0",
+    date: "2026-11-22",
+    added: [
+    "<span style='color: #F7BA0B'>【重磅】</span>支持tvbox订阅源",
+    "增加收藏失效检测",
+    "ai问片联网搜索增加Parallel Search MCP"
+    ],
+    changed: [
+    "Webtv界面美化",
+    "移除客户端去广告功能",
+    "漫画搜索界面改版，多源聚合结果显示",
+    "更换bangumi镜像地址"
+    ],
+    fixed: [
+    "修复时刻表失效"
+    ]
+  },
+  {
     version: "227.0.1",
     date: "2026-10-28",
     added: [

@@ -1,15 +1,19 @@
 'use client';
 
+import { useBangumiMirror } from '@/hooks/useBangumiMirror';
+
+import {
+  BANGUMI_FALLBACK_MIRROR,
+  BANGUMI_OFFICIAL_IMAGE_BASE_URL,
+  BANGUMI_OFFICIAL_SITE_URL,
+} from './bangumi-mirrors';
+import { loadBangumiMirrors } from './bangumi-mirrors.client';
+
 export type AnimeDataSource =
   | 'direct'
   | 'server-proxy'
   | 'custom-baseurl'
   | 'sakura';
-
-/** 桜色镜像站：全域名镜像 bgm.tv → bangumi.lol */
-export const BANGUMI_SAKURA_API_BASE_URL = 'https://api.bangumi.lol';
-export const BANGUMI_SAKURA_SITE_URL = 'https://bangumi.lol';
-export const BANGUMI_OFFICIAL_SITE_URL = 'https://bgm.tv';
 
 export function isValidAnimeDataSource(
   value: string | null | undefined
@@ -70,10 +74,14 @@ export interface BangumiScheduleItem {
   id: string;
   name: string;
   name_cn: string;
+  alternateTitles?: string[];
   /** BGM 星期约定：0=周一 .. 6=周日。未知放送时间的条目也带星期 */
   weekday: number;
   /** 北京时间 HH:MM，仅匹配到精确放送时刻的条目有 */
   time?: string;
+  scheduleLabel?: string;
+  airingAt?: number;
+  episode?: number;
   /** 评分文本（一位小数），如 "8.1" */
   rating?: string;
   air_date?: string;
@@ -94,6 +102,7 @@ export interface BangumiScheduleSlot {
 export interface BangumiScheduleDay {
   en: string;
   cn: string;
+  date?: string;
   slots: BangumiScheduleSlot[];
   /** 该日未知放送时间（BGM 有星期但匹配不到精确时刻）的条目 */
   unknown: BangumiScheduleItem[];
@@ -106,6 +115,7 @@ export interface BangumiScheduleData {
   days: BangumiScheduleDay[];
   /** 未知放送时间（匹配不到 LiveChart 的条目），展示在最底部 */
   unknown: BangumiScheduleItem[];
+  online?: BangumiScheduleItem[];
 }
 
 const BANGUMI_OFFICIAL_BASE_URL = 'https://api.bgm.tv';
@@ -156,44 +166,42 @@ function getBackupAnimeDataSource(
 
 function getCustomAnimeBaseUrl(): string {
   if (typeof window === 'undefined') return '';
-  return localStorage.getItem('animeCustomBaseUrl') || '';
+  const localBaseUrl = normalizeBaseUrl(
+    localStorage.getItem('animeCustomBaseUrl') || ''
+  );
+  return localBaseUrl || getRuntimeConfig().BANGUMI_CUSTOM_BASE_URL || '';
 }
 
-function buildBangumiUrl(source: AnimeDataSource, path: string): string {
-  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-
+function buildBangumiUrl(
+  source: Exclude<AnimeDataSource, 'sakura'>,
+  path: string
+): string {
   switch (source) {
     case 'server-proxy':
-      return `${SERVER_PROXY_BASE_URL}${normalizedPath}`;
+      return `${SERVER_PROXY_BASE_URL}${path}`;
     case 'custom-baseurl': {
       const customBaseUrl = normalizeBaseUrl(getCustomAnimeBaseUrl());
-      if (!customBaseUrl) {
-        return `${BANGUMI_OFFICIAL_BASE_URL}${normalizedPath}`;
-      }
-      return `${customBaseUrl}${normalizedPath}`;
+      return `${customBaseUrl || BANGUMI_OFFICIAL_BASE_URL}${path}`;
     }
-    case 'sakura':
-      return `${BANGUMI_SAKURA_API_BASE_URL}${normalizedPath}`;
     case 'direct':
     default:
-      return `${BANGUMI_OFFICIAL_BASE_URL}${normalizedPath}`;
+      return `${BANGUMI_OFFICIAL_BASE_URL}${path}`;
   }
 }
 
-/** 按当前动漫数据源生成 Bangumi 条目外链（桜色镜像站 → bangumi.lol） */
-export function getBangumiSubjectUrl(id: string | number): string {
-  const origin =
-    getPrimaryAnimeDataSource() === 'sakura'
-      ? BANGUMI_SAKURA_SITE_URL
-      : BANGUMI_OFFICIAL_SITE_URL;
-  return `${origin}/subject/${encodeURIComponent(String(id))}`;
+export function useBangumiSubjectUrl(id?: string | number): string | undefined {
+  const mirror = useBangumiMirror(
+    id !== undefined && getPrimaryAnimeDataSource() === 'sakura'
+  );
+  if (id === undefined) return undefined;
+  const base = mirror
+    ? mirror.siteUrl ?? BANGUMI_FALLBACK_MIRROR.siteUrl
+    : BANGUMI_OFFICIAL_SITE_URL;
+  return `${base}/subject/${encodeURIComponent(String(id))}`;
 }
 
-async function fetchBangumiJson<T>(
-  source: AnimeDataSource,
-  path: string
-): Promise<T> {
-  const response = await fetch(buildBangumiUrl(source, path), {
+async function fetchBangumiJson<T>(url: string): Promise<T> {
+  const response = await fetch(url, {
     signal: AbortSignal.timeout(15000),
   });
 
@@ -204,17 +212,98 @@ async function fetchBangumiJson<T>(
   return response.json() as Promise<T>;
 }
 
-async function requestWithFallback<T>(path: string): Promise<T> {
+class BangumiMirrorFetchError extends Error {
+  cause: unknown;
+
+  constructor(cause: unknown) {
+    super('Bangumi 镜像 API 跨域或网络请求失败');
+    this.name = 'BangumiMirrorFetchError';
+    this.cause = cause;
+  }
+}
+
+function normalizeMirrorImages(
+  item: { images?: BangumiSubjectData['images'] | null },
+  lainBase: URL
+): void {
+  const { images } = item;
+  if (!images) return;
+
+  const basePath = lainBase.pathname.replace(/\/+$/, '');
+  for (const size of ['large', 'common', 'medium', 'small', 'grid'] as const) {
+    const image = images[size];
+    if (!image) continue;
+
+    try {
+      const url = new URL(image, lainBase);
+      if (url.host !== lainBase.host) continue;
+      const path = url.pathname.startsWith(`${basePath}/`)
+        ? url.pathname.slice(basePath.length)
+        : url.pathname;
+      images[size] = `${BANGUMI_OFFICIAL_IMAGE_BASE_URL}${path}${url.search}`;
+    } catch {
+      continue;
+    }
+  }
+}
+
+async function fetchBangumiFromSource<T>(
+  source: AnimeDataSource,
+  path: string,
+  applyMirrorImages: (data: T, lainBase: URL) => void
+): Promise<T> {
+  if (source !== 'sakura') {
+    return fetchBangumiJson<T>(buildBangumiUrl(source, path));
+  }
+
+  const mirrors = await loadBangumiMirrors();
+  let lastError: unknown = new Error('没有可用的 Bangumi 镜像站');
+  let mirrorFetchError: unknown;
+
+  for (const mirror of mirrors) {
+    try {
+      const data = await fetchBangumiJson<T>(`${mirror.apiUrl}${path}`);
+      applyMirrorImages(data, new URL(mirror.lainUrl));
+      return data;
+    } catch (error) {
+      lastError = error;
+      // 浏览器会将 CORS 拒绝和部分网络错误统一表现为 TypeError。
+      // 继续尝试其他镜像；若都失败，再让调用方临时切到本站 API 路由。
+      if (error instanceof TypeError) mirrorFetchError = error;
+    }
+  }
+
+  if (mirrorFetchError) throw new BangumiMirrorFetchError(mirrorFetchError);
+  throw lastError;
+}
+
+async function requestWithFallback<T>(
+  path: string,
+  applyMirrorImages: (data: T, lainBase: URL) => void
+): Promise<T> {
   const primary = getPrimaryAnimeDataSource();
   const backup = getBackupAnimeDataSource(primary);
 
   try {
-    return await fetchBangumiJson<T>(primary, path);
+    return await fetchBangumiFromSource(primary, path, applyMirrorImages);
   } catch (primaryError) {
+    if (primary === 'sakura' && primaryError instanceof BangumiMirrorFetchError) {
+      try {
+        // 仅 API 临时走本站服务器代理；图片 URL 仍按原有的本地设置处理。
+        return await fetchBangumiFromSource(
+          'server-proxy',
+          path,
+          applyMirrorImages
+        );
+      } catch (serverProxyError) {
+        if (!backup || backup === 'server-proxy') throw serverProxyError;
+      }
+    }
+
     if (!backup) throw primaryError;
 
     try {
-      return await fetchBangumiJson<T>(backup, path);
+      return await fetchBangumiFromSource(backup, path, applyMirrorImages);
     } catch (backupError) {
       console.error('Bangumi 主源与备用源均请求失败:', {
         primary,
@@ -264,22 +353,33 @@ export async function GetBangumiCalendarData(): Promise<BangumiCalendarData[]> {
   const cached = readBangumiCalendarCache();
   if (cached) return cached;
 
-  const data = await requestWithFallback<BangumiCalendarData[]>('/calendar');
+  const data = await requestWithFallback<BangumiCalendarData[]>(
+    '/calendar',
+    (calendar, lainBase) => {
+      for (const day of calendar) {
+        for (const item of day.items) {
+          normalizeMirrorImages(item, lainBase);
+        }
+      }
+    }
+  );
   writeBangumiCalendarCache(data);
   return data;
 }
 
 /**
  * 获取「每日放送」时刻表数据（周一到周日 + 未知放送时间）。
- * 走自建 /api/bangumi/schedule 路由（服务端聚合 BGM 日历 + LiveChart）。
+ * Bangumi + LiveChart 和 YUC 分别走同站服务端路由。
  */
-export async function GetBangumiScheduleData(): Promise<BangumiScheduleData> {
-  const response = await fetch('/api/bangumi/schedule', {
+export async function GetBangumiScheduleData(
+  source: 'bangumi' | 'yuc' = 'bangumi'
+): Promise<BangumiScheduleData> {
+  const response = await fetch(`/api/${source}/schedule`, {
     signal: AbortSignal.timeout(30000),
   });
 
   if (!response.ok) {
-    throw new Error(`Bangumi 时刻表请求失败: ${response.status}`);
+    throw new Error(`${source} 时刻表请求失败: ${response.status}`);
   }
 
   return response.json() as Promise<BangumiScheduleData>;
@@ -289,6 +389,7 @@ export async function getBangumiSubject(
   id: number | string
 ): Promise<BangumiSubjectData> {
   return requestWithFallback<BangumiSubjectData>(
-    `/v0/subjects/${encodeURIComponent(String(id))}`
+    `/v0/subjects/${encodeURIComponent(String(id))}`,
+    normalizeMirrorImages
   );
 }

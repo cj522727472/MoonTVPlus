@@ -6,6 +6,7 @@ import { cookies } from 'next/headers';
 
 import './globals.css';
 
+import { resolveAnimeScheduleDataSourceSetting } from '@/lib/anime-schedule-source';
 import { parseAuthInfo } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getUserFeatureAccess } from '@/lib/permissions';
@@ -84,10 +85,18 @@ export default async function RootLayout({
   let enableComments = false;
   let danmakuAutoLoadDefault = true;
   let recommendationDataSource = 'Mixed';
-  let tmdbApiKey = '';
   let tmdbImageBaseUrl = 'https://image.tmdb.org';
   let bangumiDataSource =
     (process.env.NEXT_PUBLIC_BANGUMI_DATA_SOURCE as any) || 'direct';
+  let animeScheduleDataSource = resolveAnimeScheduleDataSourceSetting();
+  let bangumiCustomBaseUrl =
+    process.env.BANGUMI_CUSTOM_BASE_URL ||
+    process.env.NEXT_PUBLIC_BANGUMI_CUSTOM_BASE_URL ||
+    '';
+  let bangumiCustomImageBaseUrl =
+    process.env.BANGUMI_CUSTOM_IMAGE_BASE_URL ||
+    process.env.NEXT_PUBLIC_BANGUMI_CUSTOM_IMAGE_BASE_URL ||
+    '';
   let bangumiApiBaseUrl =
     process.env.NEXT_PUBLIC_BANGUMI_API_BASE_URL ||
     process.env.BANGUMI_API_BASE_URL ||
@@ -134,7 +143,10 @@ export default async function RootLayout({
   let analyticsWebsiteId = '';
   let analyticsCustomScript = '';
   let musicFeatureEnabled = false;
-  let suwayomiEnabled = false;
+  let suwayomiEnabled = !!(
+    process.env.SUWAYOMI_ENABLED === 'true' &&
+    (process.env.SUWAYOMI_URL || process.env.NEXT_PUBLIC_SUWAYOMI_URL)
+  );
   let booksEnabled =
     process.env.OPDS_ENABLED === 'true' ||
     process.env.LEGADO_ENABLED === 'true';
@@ -144,7 +156,9 @@ export default async function RootLayout({
   // 特殊源名单：供客户端按入口隔离收藏与播放记录。
   // 入口开关是本机 cookie，与存储模式无关，所以 localstorage 模式也要注入；
   // getConfig() 有模块级缓存，generateMetadata 里已经调过一次，这里不产生额外读取。
-  const specialSourceApis = (await getConfig()).SpecialSourceApis || [];
+  const config = await getConfig();
+  const specialSourceApis = config.SpecialSourceApis || [];
+  const tmdbConfigured = Boolean(config.SiteConfig.TMDBApiKey?.trim());
   let userFeatureAccess =
     storageType === 'localstorage'
       ? await getUserFeatureAccess(process.env.USERNAME || 'localstorage-owner')
@@ -159,7 +173,6 @@ export default async function RootLayout({
     const authInfo = parseAuthInfo(cookieStore.get('auth')?.value);
     userFeatureAccess = await getUserFeatureAccess(authInfo?.username);
 
-    const config = await getConfig();
     siteName = config.SiteConfig.SiteName;
     announcement = config.SiteConfig.Announcement;
     announcementDisplayMode =
@@ -182,10 +195,14 @@ export default async function RootLayout({
     danmakuAutoLoadDefault = config.SiteConfig.DanmakuAutoLoadDefault !== false;
     recommendationDataSource =
       config.SiteConfig.RecommendationDataSource || 'Mixed';
-    tmdbApiKey = config.SiteConfig.TMDBApiKey || '';
     tmdbImageBaseUrl =
       config.SiteConfig.TMDBImageBaseUrl || 'https://image.tmdb.org';
     bangumiDataSource = config.SiteConfig.BangumiDataSource || 'direct';
+    animeScheduleDataSource = resolveAnimeScheduleDataSourceSetting(
+      config.SiteConfig.AnimeScheduleDataSource
+    );
+    bangumiCustomBaseUrl = config.SiteConfig.BangumiCustomBaseUrl || '';
+    bangumiCustomImageBaseUrl = config.SiteConfig.BangumiCustomImageBaseUrl || '';
     bangumiApiBaseUrl =
       config.SiteConfig.BangumiApiBaseUrl || 'https://api.bgm.tv';
     bangumiImageBaseUrl = config.SiteConfig.BangumiImageBaseUrl || '';
@@ -312,6 +329,9 @@ export default async function RootLayout({
     RecommendationDataSource: recommendationDataSource,
     TMDB_IMAGE_BASE_URL: tmdbImageBaseUrl,
     BANGUMI_DATA_SOURCE: bangumiDataSource,
+    ANIME_SCHEDULE_DATA_SOURCE: animeScheduleDataSource,
+    BANGUMI_CUSTOM_BASE_URL: bangumiCustomBaseUrl,
+    BANGUMI_CUSTOM_IMAGE_BASE_URL: bangumiCustomImageBaseUrl,
     BANGUMI_API_BASE_URL: bangumiApiBaseUrl,
     BANGUMI_IMAGE_BASE_URL: bangumiImageBaseUrl,
     ENABLE_TV_MODE: process.env.ENABLE_TV_MODE !== 'false',
@@ -451,7 +471,7 @@ export default async function RootLayout({
             siteName={siteName}
             announcement={announcement}
             announcementDisplayMode={announcementDisplayMode}
-            tmdbApiKey={tmdbApiKey}
+            tmdbConfigured={tmdbConfigured}
           >
             <WatchRoomProvider>
               <DownloadProvider>
